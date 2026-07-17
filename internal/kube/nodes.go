@@ -79,30 +79,6 @@ func IsReady(node *corev1.Node) bool {
 	return false
 }
 
-// HasAnyLabel reports whether the node carries any of the given label keys.
-func HasAnyLabel(node *corev1.Node, keys []string) bool {
-	for _, k := range keys {
-		if _, ok := node.Labels[k]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-// HasAnyTaint reports whether the node carries any taint whose key is in keys.
-func HasAnyTaint(node *corev1.Node, keys []string) bool {
-	keySet := make(map[string]struct{}, len(keys))
-	for _, k := range keys {
-		keySet[k] = struct{}{}
-	}
-	for _, t := range node.Spec.Taints {
-		if _, ok := keySet[t.Key]; ok {
-			return true
-		}
-	}
-	return false
-}
-
 // NodeZone returns the node's topology zone, or "" if unset.
 func NodeZone(node *corev1.Node) string {
 	return node.Labels[LabelZone]

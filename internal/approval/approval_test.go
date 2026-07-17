@@ -93,6 +93,22 @@ func TestDecisionForLatestWins(t *testing.T) {
 	}
 }
 
+func TestDecisionForLaterEntryWithoutTimestampWins(t *testing.T) {
+	// A decision appended by hand (kubectl patch) often has no timestamp; it
+	// must override the earlier timestamped decision, not be silently ignored.
+	earlier := metav1.NewTime(time.Now().Add(-time.Hour))
+	spec := v1alpha1.ApprovalSpec{
+		Gates: []v1alpha1.GateDecision{
+			{Gate: v1alpha1.GateDrain, Decision: v1alpha1.DecisionApproved, Time: &earlier},
+			{Gate: v1alpha1.GateDrain, Decision: v1alpha1.DecisionRejected},
+		},
+	}
+	dec, ok := approval.DecisionFor(spec, v1alpha1.GateDrain)
+	if !ok || dec.Decision != v1alpha1.DecisionRejected {
+		t.Fatalf("decision = %+v, want the later (untimestamped) rejection", dec)
+	}
+}
+
 func TestDecisionForNone(t *testing.T) {
 	if _, ok := approval.DecisionFor(v1alpha1.ApprovalSpec{}, v1alpha1.GateDrain); ok {
 		t.Error("expected no decision for empty spec")

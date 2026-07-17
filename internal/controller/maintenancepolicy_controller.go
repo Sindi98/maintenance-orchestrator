@@ -14,7 +14,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/Sindi98/maintenance-orchestrator/api/v1alpha1"
-	"github.com/Sindi98/maintenance-orchestrator/internal/config"
 	"github.com/Sindi98/maintenance-orchestrator/internal/window"
 )
 
@@ -24,7 +23,6 @@ import (
 type MaintenancePolicyReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
-	Config *config.Config
 }
 
 // +kubebuilder:rbac:groups=maintenance.platform.dev,resources=maintenancepolicies,verbs=get;list;watch

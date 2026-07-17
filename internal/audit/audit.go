@@ -28,7 +28,6 @@ const (
 	ActionApprovalDenied     = "approval.denied"
 	ActionPlanGenerated      = "plan.generated"
 	ActionNodeCordoned       = "node.cordoned"
-	ActionPodEvicted         = "pod.evicted"
 	ActionNodeDrained        = "node.drained"
 	ActionNodeUncordoned     = "node.uncordoned"
 	ActionNodeReplacing      = "node.replacing"

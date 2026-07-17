@@ -112,6 +112,18 @@ func IsActive(p v1alpha1.Phase) bool {
 	return !IsTerminal(p)
 }
 
+// CanPause reports whether a phase can transition to Paused on spec.pause.
+// Shared by the controller (which acts on it) and the dashboard (which shows
+// the pause button), so the rule cannot drift between the two.
+func CanPause(p v1alpha1.Phase) bool {
+	allowed, ok := transitions[p]
+	if !ok {
+		return false
+	}
+	_, ok = allowed[v1alpha1.PhasePaused]
+	return ok
+}
+
 // CanTransition reports whether moving from -> to is allowed. Staying put is
 // always allowed; an empty 'from' (no phase yet) may enter Pending or Validating.
 func CanTransition(from, to v1alpha1.Phase) bool {

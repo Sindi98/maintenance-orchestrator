@@ -46,7 +46,11 @@ func RequiresGate(policy v1alpha1.ApprovalPolicy, gate v1alpha1.Gate) bool {
 	}
 }
 
-// DecisionFor returns the most recent recorded decision for the given gate, if any.
+// DecisionFor returns the most recent recorded decision for the given gate, if
+// any. "Most recent" is the later timestamp when both entries carry one;
+// otherwise the entry appearing later in the list wins — so a decision appended
+// without a timestamp (e.g. a hand-written kubectl patch) still overrides an
+// earlier one instead of being silently ignored.
 func DecisionFor(spec v1alpha1.ApprovalSpec, gate v1alpha1.Gate) (*v1alpha1.GateDecision, bool) {
 	var found *v1alpha1.GateDecision
 	for i := range spec.Gates {
@@ -58,10 +62,10 @@ func DecisionFor(spec v1alpha1.ApprovalSpec, gate v1alpha1.Gate) (*v1alpha1.Gate
 			found = g
 			continue
 		}
-		// Prefer the decision with the later timestamp; treat a nil time as oldest.
-		if g.Time != nil && (found.Time == nil || g.Time.After(found.Time.Time)) {
-			found = g
+		if g.Time != nil && found.Time != nil && found.Time.After(g.Time.Time) {
+			continue // the earlier entry has a strictly later timestamp
 		}
+		found = g
 	}
 	return found, found != nil
 }

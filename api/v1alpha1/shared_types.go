@@ -182,11 +182,7 @@ const (
 // Block reasons (machine-readable, recorded in status.nodes[].blockReason).
 const (
 	BlockPDB              = "PDB"
-	BlockFinalizer        = "Finalizer"
 	BlockStuckTermination = "StuckTermination"
-	BlockCapacity         = "Capacity"
-	BlockDaemonSet        = "DaemonSetIgnored"
-	BlockLocalStorage     = "LocalStorageRisk"
 	BlockEvictionError    = "EvictionError"
 	BlockTimeout          = "Timeout"
 	BlockMachineNotFound  = "MachineNotFound"

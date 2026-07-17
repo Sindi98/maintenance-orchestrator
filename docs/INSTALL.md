@@ -158,6 +158,9 @@ metriche, service UI). La policy di default e i sample NON sono inclusi (sono CR
 richiedono i CRD già `Established`).
 ```bash
 kubectl apply -k deploy
+kubectl wait --for condition=Established \
+  crd/maintenancepolicies.maintenance.platform.dev \
+  crd/maintenancerequests.maintenance.platform.dev --timeout=60s
 kubectl apply -f deploy/samples/policy-cluster-default.yaml
 ```
 

@@ -114,11 +114,14 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	mr, err := parseRequestForm(r)
 	if err != nil {
+		// Content-Type must be set before WriteHeader or it is silently dropped.
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusBadRequest)
 		s.renderPage(w, "new.html", newDataFromForm(err.Error(), r))
 		return
 	}
 	if err := s.client.Create(r.Context(), mr); err != nil {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusConflict)
 		s.renderPage(w, "new.html", newDataFromForm("create failed: "+err.Error(), r))
 		return

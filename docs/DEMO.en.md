@@ -72,11 +72,20 @@ kind load docker-image maintenance-orchestrator:latest --name mo-demo
 
 ```bash
 kubectl apply -k deploy
+# Wait for the CRDs to be registered before creating the policy (avoids
+# "no matches for kind MaintenancePolicy" on slow clusters)
+kubectl wait --for condition=Established \
+  crd/maintenancepolicies.maintenance.platform.dev \
+  crd/maintenancerequests.maintenance.platform.dev --timeout=60s
 kubectl apply -f deploy/samples/policy-cluster-default.yaml
 kubectl -n maintenance-orchestrator-system rollout status deploy/maintenance-orchestrator
 
-# Label the workers as a demo "pool"
+# Label the workers as a demo "pool", EXCLUDING the node hosting the controller:
+# draining that node would interrupt the demo (see Troubleshooting)
+CTRL_NODE=$(kubectl -n maintenance-orchestrator-system get pod \
+  -l app.kubernetes.io/name=maintenance-orchestrator -o jsonpath='{.items[0].spec.nodeName}')
 for n in $(kubectl get nodes -l '!node-role.kubernetes.io/control-plane' -o name); do
+  [ "${n#node/}" = "$CTRL_NODE" ] && continue
   kubectl label "$n" pool=demo --overwrite
 done
 
@@ -111,9 +120,11 @@ kubectl rollout status deploy/web
 ```
 
 > ⚠️ **Tip:** don't drain the worker hosting the controller, or you'll interrupt the demo.
-> Check where it runs and target a different node.
+> The loop above already excludes it from the `demo` pool; for the explicit
+> targets (§5–6) pick a node **different** from `$CTRL_NODE`:
 > ```bash
-> kubectl -n maintenance-orchestrator-system get pod -o wide   # note the NODE
+> echo "controller on: $CTRL_NODE"
+> kubectl get nodes -l pool=demo    # safe demo candidates
 > ```
 
 ---
@@ -147,12 +158,27 @@ kubectl get mreq drain-one -o jsonpath='riskScore={.status.plan.riskScore}{"\n"}
 
 ## 6. Execute: a real node drain
 
-Flip the **same** request to `Execute` and watch progress:
+A request is an **auditable** operation: once it finishes (`Completed`) it is never
+re-run, and changing `spec.mode` on a finished request has no effect (like Jobs).
+Create a **new** `Execute` request for the same node instead:
 ```bash
-kubectl patch mreq drain-one --type=merge -p '{"spec":{"mode":"Execute"}}'
+cat <<EOF | kubectl apply -f -
+apiVersion: maintenance.platform.dev/v1alpha1
+kind: MaintenanceRequest
+metadata: { name: drain-one-exec }
+spec:
+  mode: Execute
+  reason: "node maintenance (follows drain-one analysis)"
+  requestedBy: "you@example.com"
+  target: { type: Node, nodeNames: ["mo-demo-worker2"] }
+  strategy: Serial
+  maxConcurrent: 1
+  uncordonAfter: true
+  approval: { policy: AutoApprove }
+EOF
 
-watch -n2 "kubectl get mreq drain-one -o jsonpath='{.status.phase}{\" \"}{.status.summary}{\"\n\"}'; \
-  echo '--- nodes ---'; kubectl get mreq drain-one -o jsonpath='{range .status.nodes[*]}{.node}{\"\t\"}{.phase}{\"\t\"}{.message}{\"\n\"}{end}'"
+watch -n2 "kubectl get mreq drain-one-exec -o jsonpath='{.status.phase}{\" \"}{.status.summary}{\"\n\"}'; \
+  echo '--- nodes ---'; kubectl get mreq drain-one-exec -o jsonpath='{range .status.nodes[*]}{.node}{\"\t\"}{.phase}{\"\t\"}{.message}{\"\n\"}{end}'"
 ```
 In parallel, watch the node go `SchedulingDisabled` and pods reschedule (the
 `minAvailable: 2` PDB is honored by the eviction API):

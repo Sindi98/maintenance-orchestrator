@@ -54,9 +54,27 @@ func TestNodesToRelease(t *testing.T) {
 		t.Errorf("nodesToRelease with UncordonAfter=false = %v, want nil", got)
 	}
 
-	// Replacement requests destroy nodes, so there is nothing to return to service.
+	// Replacement requests: nodes whose Machine was NOT deleted yet (still
+	// draining, or blocked before replacement) are released so an abort does not
+	// strand them cordoned; nodes past Replacing are being destroyed and are not.
 	up := &v1alpha1.UpgradeSpec{Strategy: v1alpha1.UpgradeReplaceNode}
-	if got := nodesToRelease(mkReq(true, up, v1alpha1.NodeDraining, v1alpha1.NodeBlocked)); got != nil {
-		t.Errorf("nodesToRelease for a replacement request = %v, want nil", got)
+	mrUp := mkReq(true, up,
+		v1alpha1.NodeDraining, v1alpha1.NodeReplacing, v1alpha1.NodeAwaitingReplacement)
+	if got := nodesToRelease(mrUp); len(got) != 1 || got[0] != "a-node" {
+		t.Errorf("nodesToRelease for a replacement request = %v, want [a-node]", got)
+	}
+	// A node blocked by the replacement timeout had its Machine deleted: keep it.
+	mrUpBlocked := mkReq(true, up, v1alpha1.NodeBlocked)
+	mrUpBlocked.Status.Nodes[0].BlockReason = v1alpha1.BlockReplaceTimeout
+	if got := nodesToRelease(mrUpBlocked); got != nil {
+		t.Errorf("nodesToRelease for replace-timeout-blocked node = %v, want nil", got)
+	}
+
+	// While the Uncordon gate is pending, an abort must not bypass the approver:
+	// nothing is released.
+	mrGate := mkReq(true, nil, v1alpha1.NodePostCheck)
+	mrGate.Status.ApprovalGate = v1alpha1.GateUncordon
+	if got := nodesToRelease(mrGate); got != nil {
+		t.Errorf("nodesToRelease with pending Uncordon gate = %v, want nil", got)
 	}
 }

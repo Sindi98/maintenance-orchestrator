@@ -29,6 +29,9 @@ docker build -t maintenance-orchestrator:latest .
 kind load docker-image maintenance-orchestrator:latest --name mo-demo
 # 3) installa controller + dashboard + policy di default
 kubectl apply -k deploy
+kubectl wait --for condition=Established \
+  crd/maintenancepolicies.maintenance.platform.dev \
+  crd/maintenancerequests.maintenance.platform.dev --timeout=60s
 kubectl apply -f deploy/samples/policy-cluster-default.yaml
 kubectl -n maintenance-orchestrator-system rollout status deploy/maintenance-orchestrator
 # 4) apri la dashboard
@@ -119,7 +122,7 @@ maintenance-orchestrator/
 ```
 ## Prerequisiti
 - Go **1.22+**
-- Cluster Kubernetes **>= 1.22** o OpenShift **>= 4.9** (eviction `policy/v1`)
+- Cluster Kubernetes **≥ 1.27** o OpenShift **≥ 4.12** (vedi [`docs/INSTALL.md`](docs/INSTALL.md))
 - `kubectl` / `oc`, `make`, Docker o Podman per l'immagine
 - (opzionale) Prometheus Operator per il `ServiceMonitor`; un CNI che applichi le
   `NetworkPolicy`
@@ -134,9 +137,9 @@ make manifests     # rigenera CRD (deploy/crd) e ClusterRole (deploy/rbac/role.y
 make docker-build IMG=registry.example.com/maintenance-orchestrator:v0.1.0
 make docker-push   IMG=registry.example.com/maintenance-orchestrator:v0.1.0
 ```
-> **Nota `go.sum`:** il repository fornisce i sorgenti ma non `go.sum`. Esegui
-> `make tidy` (con accesso a `proxy.golang.org`) prima del primo `make build` /
-> `docker build`.
+> **Nota `go.sum`:** `go.sum` è versionato nel repository, quindi il primo
+> `make build` / `docker build` funziona senza passi preliminari. `make tidy`
+> serve solo dopo aver cambiato le dipendenze.
 ### Esecuzione locale
 ```bash
 make install       # applica le CRD al cluster corrente
@@ -198,7 +201,8 @@ ricrea dal template — quindi alla versione del pool. Campi:
   esiste un nodo `Ready` a quella versione; un nodo già alla versione viene saltato.
 - `replacementTimeout` — attesa massima per il nodo sostitutivo (default da config).
 
-Richiede `allowNodeReplacement: true` nella policy (off di default, opt-in) e una
+Richiede `allowNodeReplacement: true` nella policy (off nei default integrati;
+la policy di esempio `cluster-default` lo abilita) e una
 Machine API presente. Su cluster senza Machine API (es. `kind`) il preflight
 restituisce `MACHINE_NOT_FOUND`. Esempio: [`deploy/samples/mreq-pool-upgrade.yaml`](deploy/samples/mreq-pool-upgrade.yaml).
 ### MaintenancePolicy (`mpol`) - guardrail di cluster
@@ -253,7 +257,9 @@ Ogni check produce `status` (Pass/Warn/Fail), un `code` e dettagli strutturati.
 | `MACHINE_NOT_FOUND` | Fail | upgrade richiesto ma nessuna Machine regge il nodo |
 | `ALREADY_AT_TARGET_VERSION` | Warn | nodo gia alla versione target (sara `Skipped`) |
 | `REPLACEMENT_NOT_ALLOWED` | Fail | `spec.upgrade` ma policy senza `allowNodeReplacement` |
-Un solo `Fail` porta la richiesta in `Blocked` (in `Execute`).
+Un solo `Fail` porta la richiesta in `Blocked` (`Execute`/`Advisory`, con
+ri-valutazione periodica); una `DryRun` completa comunque, riportando i `Fail`
+in `status.preflight`.
 ## Guardrail di policy
 - **Control-plane**: drenabile solo se `policy.protectControlPlane=false` **e**
   `request.allowControlPlane=true` (doppio gate).

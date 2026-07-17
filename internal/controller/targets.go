@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -9,9 +10,22 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/Sindi98/maintenance-orchestrator/api/v1alpha1"
 )
+
+// errInvalidTarget marks target-resolution failures caused by the request's own
+// spec (missing/invalid fields). These are permanent: retrying cannot fix them,
+// so the reconciler fails the request instead of requeueing. Transient API
+// errors are NOT wrapped with this sentinel and are retried.
+var errInvalidTarget = errors.New("invalid target")
+
+// isPermanentTargetError reports whether a resolveTarget error is a permanent
+// spec problem rather than a transient API failure.
+func isPermanentTargetError(err error) bool {
+	return errors.Is(err, errInvalidTarget)
+}
 
 // resolvedTarget is the outcome of resolving a TargetRef into concrete nodes.
 type resolvedTarget struct {
@@ -35,16 +49,23 @@ func (r *MaintenanceRequestReconciler) resolveTarget(ctx context.Context, mr *v1
 	case v1alpha1.TargetPool:
 		return r.resolvePool(ctx, t.PoolKey, t.PoolValue)
 	default:
-		return resolvedTarget{}, fmt.Errorf("unsupported target type %q", t.Type)
+		return resolvedTarget{}, fmt.Errorf("%w: unsupported target type %q", errInvalidTarget, t.Type)
 	}
 }
 
 func (r *MaintenanceRequestReconciler) resolveNodeNames(ctx context.Context, names []string) (resolvedTarget, error) {
 	if len(names) == 0 {
-		return resolvedTarget{}, fmt.Errorf("node target requires spec.target.nodeNames")
+		return resolvedTarget{}, fmt.Errorf("%w: node target requires spec.target.nodeNames", errInvalidTarget)
 	}
 	var res resolvedTarget
+	seen := sets.New[string]()
 	for _, name := range names {
+		// Duplicate names would produce duplicate plan/status entries and skew
+		// the unavailability math; maintain each node once.
+		if seen.Has(name) {
+			continue
+		}
+		seen.Insert(name)
 		node, err := r.kube.GetNode(ctx, name)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
@@ -62,11 +83,11 @@ func (r *MaintenanceRequestReconciler) resolveNodeNames(ctx context.Context, nam
 
 func (r *MaintenanceRequestReconciler) resolveSelector(ctx context.Context, sel *metav1.LabelSelector) (resolvedTarget, error) {
 	if sel == nil {
-		return resolvedTarget{}, fmt.Errorf("nodeSelector target requires spec.target.selector")
+		return resolvedTarget{}, fmt.Errorf("%w: nodeSelector target requires spec.target.selector", errInvalidTarget)
 	}
 	s, err := metav1.LabelSelectorAsSelector(sel)
 	if err != nil {
-		return resolvedTarget{}, fmt.Errorf("invalid node selector: %w", err)
+		return resolvedTarget{}, fmt.Errorf("%w: invalid node selector: %v", errInvalidTarget, err)
 	}
 	nodes, err := r.kube.ListNodes(ctx, s)
 	if err != nil {
@@ -78,7 +99,7 @@ func (r *MaintenanceRequestReconciler) resolveSelector(ctx context.Context, sel 
 
 func (r *MaintenanceRequestReconciler) resolvePool(ctx context.Context, key, value string) (resolvedTarget, error) {
 	if key == "" || value == "" {
-		return resolvedTarget{}, fmt.Errorf("pool target requires spec.target.poolKey and poolValue")
+		return resolvedTarget{}, fmt.Errorf("%w: pool target requires spec.target.poolKey and poolValue", errInvalidTarget)
 	}
 	s := labels.SelectorFromSet(labels.Set{key: value})
 	nodes, err := r.kube.ListNodes(ctx, s)

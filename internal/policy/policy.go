@@ -5,6 +5,7 @@ package policy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -70,14 +71,15 @@ func WithDefaults(spec v1alpha1.MaintenancePolicySpec) v1alpha1.MaintenancePolic
 	return spec
 }
 
-// Effective is a fully-defaulted policy plus provenance metadata.
+// ErrPolicyNotFound marks a request whose explicit policyRef names a
+// MaintenancePolicy that does not exist — a permanent spec problem, as opposed
+// to a transient API failure while resolving.
+var ErrPolicyNotFound = errors.New("maintenance policy not found")
+
+// Effective is a fully-defaulted resolved policy.
 type Effective struct {
 	// Spec is the resolved policy with defaults applied.
 	Spec v1alpha1.MaintenancePolicySpec
-	// Name is the resolved policy object name, or "" when built-in defaults are used.
-	Name string
-	// Found reports whether an actual MaintenancePolicy object backed this result.
-	Found bool
 }
 
 // Resolve returns the effective policy for a request. Resolution order:
@@ -101,13 +103,13 @@ func Resolve(ctx context.Context, c client.Client, req *v1alpha1.MaintenanceRequ
 	if err := c.Get(ctx, types.NamespacedName{Name: name}, pol); err != nil {
 		if apierrors.IsNotFound(err) {
 			if explicit {
-				return nil, fmt.Errorf("referenced MaintenancePolicy %q not found", name)
+				return nil, fmt.Errorf("%w: referenced MaintenancePolicy %q", ErrPolicyNotFound, name)
 			}
-			return &Effective{Spec: WithDefaults(DefaultSpec()), Name: name}, nil
+			return &Effective{Spec: WithDefaults(DefaultSpec())}, nil
 		}
 		return nil, fmt.Errorf("get MaintenancePolicy %q: %w", name, err)
 	}
-	return &Effective{Spec: WithDefaults(pol.Spec), Name: name, Found: true}, nil
+	return &Effective{Spec: WithDefaults(pol.Spec)}, nil
 }
 
 // IsControlPlaneNode reports whether the node is a control-plane node per the policy.
