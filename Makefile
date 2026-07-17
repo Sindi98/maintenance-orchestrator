@@ -66,29 +66,26 @@ docker-build: ## Build the container image ($(IMG))
 docker-push: ## Push the container image ($(IMG))
 	docker push $(IMG)
 
+# The CRD/RBAC dirs contain a kustomization.yaml, so they must be applied with
+# -k: `kubectl apply -f <dir>` would also try to apply the kustomization.yaml
+# itself as a resource and fail.
 .PHONY: install
 install: ## Install CRDs into the current cluster
-	kubectl apply -f $(CRD_DIR)
+	kubectl apply -k $(CRD_DIR)
 
 .PHONY: uninstall
 uninstall: ## Remove CRDs from the current cluster
-	kubectl delete -f $(CRD_DIR) --ignore-not-found
+	kubectl delete -k $(CRD_DIR) --ignore-not-found
 
 .PHONY: deploy
 deploy: ## Deploy namespace, CRDs, RBAC, config and the manager
-	kubectl apply -f deploy/manager/namespace.yaml
-	kubectl apply -f $(CRD_DIR)
-	kubectl apply -f $(RBAC_DIR)
-	kubectl apply -f deploy/manager/configmap.yaml
-	kubectl apply -f deploy/manager/deployment.yaml
-	kubectl apply -f deploy/manager/service.yaml
-	kubectl apply -f deploy/manager/ui-service.yaml
+	kubectl apply -k deploy
 	@echo ">> Next: kubectl apply -f deploy/samples/policy-cluster-default.yaml"
 
 .PHONY: undeploy
-undeploy: ## Remove the controller deployment from the cluster
+undeploy: ## Remove the controller deployment from the cluster (keeps CRDs; use 'uninstall' for those)
 	kubectl delete -f deploy/manager/ui-service.yaml --ignore-not-found
 	kubectl delete -f deploy/manager/service.yaml --ignore-not-found
 	kubectl delete -f deploy/manager/deployment.yaml --ignore-not-found
 	kubectl delete -f deploy/manager/configmap.yaml --ignore-not-found
-	kubectl delete -f $(RBAC_DIR) --ignore-not-found
+	kubectl delete -k $(RBAC_DIR) --ignore-not-found

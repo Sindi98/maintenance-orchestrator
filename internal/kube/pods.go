@@ -108,12 +108,11 @@ func PodRequests(pod *corev1.Pod) (cpu, mem resource.Quantity) {
 
 // Workload identifies the controller owning a pod and its declared replica count.
 type Workload struct {
-	Kind          string
-	Namespace     string
-	Name          string
-	Replicas      int32
-	ControllerUID types.UID
-	IsController  bool
+	Kind         string
+	Namespace    string
+	Name         string
+	Replicas     int32
+	IsController bool
 }
 
 // ResolveWorkload walks ownerReferences to identify the controlling workload and
@@ -130,34 +129,34 @@ func (c *Client) ResolveWorkload(ctx context.Context, pod *corev1.Pod) (Workload
 		rs := &appsv1.ReplicaSet{}
 		if err := c.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: ctrl.Name}, rs); err != nil {
 			if apierrors.IsNotFound(err) {
-				return Workload{Kind: "ReplicaSet", Namespace: pod.Namespace, Name: ctrl.Name, Replicas: 1, ControllerUID: ctrl.UID, IsController: true}, nil
+				return Workload{Kind: "ReplicaSet", Namespace: pod.Namespace, Name: ctrl.Name, Replicas: 1, IsController: true}, nil
 			}
 			return Workload{}, err
 		}
 		if dctrl := metav1.GetControllerOf(rs); dctrl != nil && dctrl.Kind == "Deployment" {
 			dep := &appsv1.Deployment{}
 			if err := c.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: dctrl.Name}, dep); err == nil {
-				return Workload{Kind: "Deployment", Namespace: dep.Namespace, Name: dep.Name, Replicas: int32OrDefault(dep.Spec.Replicas, 1), ControllerUID: dep.UID, IsController: true}, nil
+				return Workload{Kind: "Deployment", Namespace: dep.Namespace, Name: dep.Name, Replicas: int32OrDefault(dep.Spec.Replicas, 1), IsController: true}, nil
 			}
 		}
-		return Workload{Kind: "ReplicaSet", Namespace: rs.Namespace, Name: rs.Name, Replicas: int32OrDefault(rs.Spec.Replicas, 1), ControllerUID: rs.UID, IsController: true}, nil
+		return Workload{Kind: "ReplicaSet", Namespace: rs.Namespace, Name: rs.Name, Replicas: int32OrDefault(rs.Spec.Replicas, 1), IsController: true}, nil
 
 	case "StatefulSet":
 		ss := &appsv1.StatefulSet{}
 		if err := c.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: ctrl.Name}, ss); err != nil {
 			if apierrors.IsNotFound(err) {
-				return Workload{Kind: "StatefulSet", Namespace: pod.Namespace, Name: ctrl.Name, Replicas: 1, ControllerUID: ctrl.UID, IsController: true}, nil
+				return Workload{Kind: "StatefulSet", Namespace: pod.Namespace, Name: ctrl.Name, Replicas: 1, IsController: true}, nil
 			}
 			return Workload{}, err
 		}
-		return Workload{Kind: "StatefulSet", Namespace: ss.Namespace, Name: ss.Name, Replicas: int32OrDefault(ss.Spec.Replicas, 1), ControllerUID: ss.UID, IsController: true}, nil
+		return Workload{Kind: "StatefulSet", Namespace: ss.Namespace, Name: ss.Name, Replicas: int32OrDefault(ss.Spec.Replicas, 1), IsController: true}, nil
 
 	case "DaemonSet":
-		return Workload{Kind: "DaemonSet", Namespace: pod.Namespace, Name: ctrl.Name, Replicas: 0, ControllerUID: ctrl.UID, IsController: true}, nil
+		return Workload{Kind: "DaemonSet", Namespace: pod.Namespace, Name: ctrl.Name, Replicas: 0, IsController: true}, nil
 
 	default:
 		// Job, CronJob-spawned Job, or a custom controller.
-		return Workload{Kind: ctrl.Kind, Namespace: pod.Namespace, Name: ctrl.Name, Replicas: 1, ControllerUID: ctrl.UID, IsController: true}, nil
+		return Workload{Kind: ctrl.Kind, Namespace: pod.Namespace, Name: ctrl.Name, Replicas: 1, IsController: true}, nil
 	}
 }
 

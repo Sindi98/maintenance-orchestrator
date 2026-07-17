@@ -82,18 +82,31 @@ func TestKubeletVersionAndReadyAtVersion(t *testing.T) {
 }
 
 func TestFindMachine(t *testing.T) {
-	// OpenShift annotation fast path: no list required.
+	// OpenShift annotation fast path: the annotated Machine exists.
+	osMachine := newMachine(gvkOpenShiftMachine, "openshift-machine-api", "os-machine-1", "", "")
 	osNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
 		Name:        "os-1",
 		Annotations: map[string]string{annOpenShiftMachine: "openshift-machine-api/os-machine-1"},
 	}}
-	c := New(fakeClient(t))
+	c := New(fakeClient(t, osMachine))
 	ref, err := c.FindMachine(context.Background(), osNode, v1alpha1.MachineAPIOpenShift)
 	if err != nil {
 		t.Fatalf("FindMachine openshift: %v", err)
 	}
 	if ref == nil || ref.Namespace != "openshift-machine-api" || ref.Name != "os-machine-1" {
 		t.Fatalf("openshift fast path ref = %+v", ref)
+	}
+
+	// A dangling annotation (Machine deleted) must NOT be trusted: with no
+	// matching Machine anywhere, FindMachine reports none instead of returning
+	// a ref whose deletion would silently no-op.
+	dangling := New(fakeClient(t))
+	refDangling, err := dangling.FindMachine(context.Background(), osNode, v1alpha1.MachineAPIOpenShift)
+	if err != nil {
+		t.Fatalf("FindMachine dangling annotation: %v", err)
+	}
+	if refDangling != nil {
+		t.Fatalf("dangling annotation ref = %+v, want nil", refDangling)
 	}
 
 	// Cluster API providerID match via list.

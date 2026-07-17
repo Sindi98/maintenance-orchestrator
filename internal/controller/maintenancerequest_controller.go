@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -97,13 +98,19 @@ func (r *MaintenanceRequestReconciler) Reconcile(ctx context.Context, req ctrl.R
 	}
 
 	// Pause from an interruptible phase.
-	if mr.Spec.Pause && canPause(mr.Status.Phase) {
+	if mr.Spec.Pause && statemachine.CanPause(mr.Status.Phase) {
 		return r.pause(ctx, mr)
 	}
 
 	pol, err := policy.Resolve(ctx, r.Client, mr, r.Config.DefaultPolicyName)
 	if err != nil {
-		return r.fail(ctx, mr, "PolicyResolution", err.Error())
+		// A reference to a policy that does not exist is a permanent spec problem;
+		// anything else (API timeouts etc.) is transient and must NOT terminally
+		// fail an in-flight request — return the error so it is retried.
+		if errors.Is(err, policy.ErrPolicyNotFound) {
+			return r.fail(ctx, mr, "PolicyResolution", err.Error())
+		}
+		return ctrl.Result{}, err
 	}
 
 	switch mr.Status.Phase {
@@ -175,6 +182,7 @@ func (r *MaintenanceRequestReconciler) SetupWithManager(mgr ctrl.Manager) error 
 // --- status & lifecycle helpers ---
 
 func (r *MaintenanceRequestReconciler) updateStatus(ctx context.Context, mr *v1alpha1.MaintenanceRequest) error {
+	mr.Status.ObservedGeneration = mr.Generation
 	return r.Status().Update(ctx, mr)
 }
 
@@ -219,6 +227,32 @@ func (r *MaintenanceRequestReconciler) globalDrainsInFlightExcept(ctx context.Co
 		n += countInFlight(it)
 	}
 	return n
+}
+
+// nodeBusyElsewhere reports whether another non-terminal MaintenanceRequest is
+// actively working on the named node (any in-flight per-node phase). It backs
+// the per-node exclusivity guard so two requests do not cordon/drain/uncordon
+// the same node concurrently. Best-effort: on a List error it reports false
+// (fail open rather than stalling all progress).
+func (r *MaintenanceRequestReconciler) nodeBusyElsewhere(ctx context.Context, self, nodeName string) bool {
+	list := &v1alpha1.MaintenanceRequestList{}
+	if err := r.List(ctx, list); err != nil {
+		return false
+	}
+	for i := range list.Items {
+		it := &list.Items[i]
+		if it.Name == self || statemachine.IsTerminal(it.Status.Phase) {
+			continue
+		}
+		for j := range it.Status.Nodes {
+			ns := &it.Status.Nodes[j]
+			if ns.Node != nodeName || isNodeTerminal(ns.Phase) || ns.Phase == v1alpha1.NodePending {
+				continue
+			}
+			return true
+		}
+	}
+	return false
 }
 
 // refreshActiveGauge recomputes the active_maintenances gauge from cluster state.
@@ -268,6 +302,7 @@ func (r *MaintenanceRequestReconciler) fail(ctx context.Context, mr *v1alpha1.Ma
 	if mr.Status.CompletionTime == nil {
 		mr.Status.CompletionTime = &now
 	}
+	setCondition(mr, v1alpha1.CondExecuting, metav1.ConditionFalse, "Failed", "execution aborted")
 	setCondition(mr, v1alpha1.CondFailed, metav1.ConditionTrue, reason, msg)
 	if err := r.updateStatus(ctx, mr); err != nil {
 		return ctrl.Result{}, err
@@ -367,14 +402,4 @@ func (r *MaintenanceRequestReconciler) replacementTimedOut(mr *v1alpha1.Maintena
 		return false
 	}
 	return time.Since(ns.StartTime.Time) > r.effectiveDrainTimeout(mr)+r.effectiveReplacementTimeout(mr)
-}
-
-// canPause reports whether a phase can transition to Paused on spec.pause.
-func canPause(p v1alpha1.Phase) bool {
-	switch p {
-	case v1alpha1.PhasePlanned, v1alpha1.PhaseExecuting, v1alpha1.PhaseBlocked, v1alpha1.PhaseAwaitingApproval:
-		return true
-	default:
-		return false
-	}
 }

@@ -157,6 +157,9 @@ service) at once. The default policy and samples are NOT included (they are CRs 
 the CRDs `Established` first).
 ```bash
 kubectl apply -k deploy
+kubectl wait --for condition=Established \
+  crd/maintenancepolicies.maintenance.platform.dev \
+  crd/maintenancerequests.maintenance.platform.dev --timeout=60s
 kubectl apply -f deploy/samples/policy-cluster-default.yaml
 ```
 

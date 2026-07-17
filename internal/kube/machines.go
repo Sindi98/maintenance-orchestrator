@@ -10,6 +10,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/Sindi98/maintenance-orchestrator/api/v1alpha1"
 )
@@ -85,7 +86,21 @@ func (c *Client) FindMachine(ctx context.Context, node *corev1.Node, pref v1alph
 
 	if api == v1alpha1.MachineAPIOpenShift {
 		if ns, name, ok := splitNamespacedName(node.Annotations[annOpenShiftMachine]); ok {
-			return &MachineRef{GVK: gvk, Namespace: ns, Name: name}, nil
+			// Verify the annotated Machine actually exists: DeleteMachine treats a
+			// missing Machine as a no-op, so returning a stale ref unverified would
+			// make Replace report success while deleting nothing. A dangling
+			// annotation falls through to the providerID/nodeRef scan instead.
+			u := &unstructured.Unstructured{}
+			u.SetGroupVersionKind(gvk)
+			err := c.reader().Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, u)
+			switch {
+			case err == nil:
+				return &MachineRef{GVK: gvk, Namespace: ns, Name: name}, nil
+			case apimeta.IsNoMatchError(err) || apierrors.IsNotFound(err):
+				// Fall through to the scan.
+			default:
+				return nil, fmt.Errorf("get Machine %s/%s: %w", ns, name, err)
+			}
 		}
 	}
 

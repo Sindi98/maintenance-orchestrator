@@ -7,11 +7,13 @@ package preflight
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/Sindi98/maintenance-orchestrator/api/v1alpha1"
@@ -115,7 +117,7 @@ func (e *Engine) Run(ctx context.Context, in Input) ([]v1alpha1.PreflightCheckRe
 	}
 
 	e.checkCapacity(ctx, in, removal, add)
-	e.checkUnavailability(in, add)
+	e.checkUnavailability(ctx, in, add)
 	checkWindow(in, now, add)
 	if err := e.checkReplacement(ctx, in, add); err != nil {
 		return nil, err
@@ -235,6 +237,14 @@ func (e *Engine) checkPods(
 }
 
 // checkCapacity runs the heuristic, request-based headroom check.
+//
+// Like checkUnavailability, it evaluates the PEAK simultaneous removal, not the
+// whole target scope: a rolling request (UncordonAfter) only ever has its
+// per-batch concurrency drained at once, so simulating the removal of every
+// target node together would wrongly block valid one-at-a-time maintenance of
+// a whole pool. The peak subset is chosen conservatively as the target nodes
+// with the largest allocatable (CPU-ranked and memory-ranked variants are both
+// evaluated; the worse headroom wins).
 func (e *Engine) checkCapacity(
 	ctx context.Context,
 	in Input,
@@ -249,7 +259,7 @@ func (e *Engine) checkCapacity(
 		add(v1alpha1.CodeInsufficientCap, "", v1alpha1.CheckWarn, "invalid policy node selector: "+err.Error(), nil)
 		return
 	}
-	report, err := e.Client.ComputeHeadroom(ctx, removal, sel)
+	report, err := e.peakHeadroom(ctx, in, removal, sel)
 	if err != nil {
 		add(v1alpha1.CodeInsufficientCap, "", v1alpha1.CheckWarn, "capacity check failed: "+err.Error(), nil)
 		return
@@ -265,6 +275,47 @@ func (e *Engine) checkCapacity(
 	}
 }
 
+// peakHeadroom computes headroom for the request's peak simultaneous removal.
+// For a rolling request the peak is the per-batch concurrency; the subset is
+// chosen worst-case by allocatable CPU and, separately, by allocatable memory,
+// keeping the lower of the two headrooms.
+func (e *Engine) peakHeadroom(ctx context.Context, in Input, removal sets.Set[string], sel labels.Selector) (kube.CapacityReport, error) {
+	concurrency := in.Policy.Concurrency(in.Request.Spec.MaxConcurrent)
+	if !in.Request.Spec.UncordonAfter || int(concurrency) >= removal.Len() {
+		return e.Client.ComputeHeadroom(ctx, removal, sel)
+	}
+
+	worst := func(value func(*corev1.Node) int64) sets.Set[string] {
+		nodes := make([]*corev1.Node, 0, len(in.Nodes))
+		for i := range in.Nodes {
+			nodes = append(nodes, &in.Nodes[i])
+		}
+		sort.Slice(nodes, func(a, b int) bool { return value(nodes[a]) > value(nodes[b]) })
+		subset := sets.New[string]()
+		for _, n := range nodes[:concurrency] {
+			subset.Insert(n.Name)
+		}
+		return subset
+	}
+
+	byCPU, err := e.Client.ComputeHeadroom(ctx, worst(func(n *corev1.Node) int64 {
+		return n.Status.Allocatable.Cpu().MilliValue()
+	}), sel)
+	if err != nil {
+		return kube.CapacityReport{}, err
+	}
+	byMem, err := e.Client.ComputeHeadroom(ctx, worst(func(n *corev1.Node) int64 {
+		return n.Status.Allocatable.Memory().Value()
+	}), sel)
+	if err != nil {
+		return kube.CapacityReport{}, err
+	}
+	if byMem.HeadroomPercent < byCPU.HeadroomPercent {
+		return byMem, nil
+	}
+	return byCPU, nil
+}
+
 // checkUnavailability enforces the max-unavailable guardrail over the scope
 // universe. It compares the policy limit against the PEAK number of nodes this
 // request leaves unavailable at the same time, not its whole target scope:
@@ -277,6 +328,7 @@ func (e *Engine) checkCapacity(
 //   - When the request does NOT uncordon, cordoned nodes accumulate over its
 //     lifetime, so the peak is the whole target scope (the conservative case).
 func (e *Engine) checkUnavailability(
+	ctx context.Context,
 	in Input,
 	add func(code, node string, status v1alpha1.CheckStatus, msg string, details map[string]string),
 ) {
@@ -286,6 +338,18 @@ func (e *Engine) checkUnavailability(
 	universe := in.Universe
 	if len(universe) == 0 {
 		universe = in.Nodes
+	}
+	// An explicit node-name target has no scope of its own, but the policy's cap
+	// is meant over the policy scope: evaluating it over just the named nodes
+	// would ignore nodes already cordoned elsewhere in the cluster and compute
+	// the percentage limit over an artificially small total. Best-effort widen
+	// the universe to the policy scope.
+	if in.Request.Spec.Target.Type == v1alpha1.TargetNode {
+		if sel, err := in.Policy.ScopeSelector(); err == nil {
+			if scope, err := e.Client.ListNodes(ctx, sel); err == nil && len(scope) > 0 {
+				universe = scope
+			}
+		}
 	}
 	total := int32(len(universe))
 	var already int32
@@ -358,6 +422,28 @@ func WindowsOpen(req *v1alpha1.MaintenanceRequest, spec v1alpha1.MaintenancePoli
 		}
 	}
 	return true, nil
+}
+
+// NextWindowOpening best-effort computes the next time the request's gating
+// window opens (the request's own window when set, otherwise the policy's
+// allowed windows). ok is false when there is no closed window to wait for or
+// the windows cannot be evaluated.
+func NextWindowOpening(req *v1alpha1.MaintenanceRequest, spec v1alpha1.MaintenancePolicySpec, now time.Time) (time.Time, bool) {
+	if req.Spec.MaintenanceWindow != nil {
+		next, err := window.NextOpen(*req.Spec.MaintenanceWindow, now)
+		if err != nil {
+			return time.Time{}, false
+		}
+		return next, true
+	}
+	if len(spec.AllowedWindows) > 0 {
+		next, err := window.NextOpenAny(spec.AllowedWindows, now)
+		if err != nil {
+			return time.Time{}, false
+		}
+		return next, true
+	}
+	return time.Time{}, false
 }
 
 // Worst returns the most severe status across results (Fail > Warn > Pass).

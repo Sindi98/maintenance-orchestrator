@@ -44,10 +44,13 @@ func (r *MaintenanceRequestReconciler) reconcileExecuting(ctx context.Context, m
 
 	// Uncordon gate: hold the whole request as soon as a node is drained and
 	// waiting to be returned to service, until the gate is approved.
-	// Replacement requests destroy the node instead of returning it, so the
-	// uncordon gate does not apply to them.
+	// Replacement requests destroy the node instead of returning it, and a
+	// request with uncordonAfter=false never uncordons, so the gate applies to
+	// neither (otherwise they would wait forever for an approval of an action
+	// that will never happen).
 	effPolicy := pol.ApprovalPolicy(mr.Spec.Approval.Policy)
-	uncordonGated := approval.RequiresGate(effPolicy, v1alpha1.GateUncordon) && !mr.Spec.ReplaceNodes()
+	uncordonGated := approval.RequiresGate(effPolicy, v1alpha1.GateUncordon) &&
+		mr.Spec.UncordonAfter && !mr.Spec.ReplaceNodes()
 	if uncordonGated && !uncordonApproved(mr, pol) && anyNodeAtPostCheck(mr) {
 		mr.Status.ApprovalGate = v1alpha1.GateUncordon
 		mr.Status.Phase = v1alpha1.PhaseAwaitingApproval
@@ -131,6 +134,13 @@ func (r *MaintenanceRequestReconciler) stepNode(
 		if *inFlight >= concurrency || !windowOpen {
 			return nil
 		}
+		// Per-node exclusivity across requests: if another active request is
+		// already working on this node, hold it here rather than cordon/uncordon
+		// fighting with that request. Best-effort (cache-based).
+		if r.nodeBusyElsewhere(ctx, mr.Name, ns.Node) {
+			ns.Message = "waiting: node is being maintained by another request"
+			return nil
+		}
 		node, err := r.kube.GetNode(ctx, ns.Node)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
@@ -156,6 +166,13 @@ func (r *MaintenanceRequestReconciler) stepNode(
 
 	case v1alpha1.NodeCordoning:
 		if err := r.executor.Cordon(ctx, ns.Node); err != nil {
+			if apierrors.IsNotFound(err) {
+				// Node deleted between Pending and Cordoning: skip it instead of
+				// erroring every reconcile until the global timeout fails the request.
+				setNodeTerminal(ns, v1alpha1.NodeSkipped, "", "node disappeared before cordon; skipped")
+				*inFlight--
+				return nil
+			}
 			return err
 		}
 		ns.Phase = v1alpha1.NodeDraining
@@ -227,32 +244,42 @@ func (r *MaintenanceRequestReconciler) stepNode(
 		return nil
 
 	case v1alpha1.NodeReplacing:
-		// Capture how many Ready nodes are already at the target version before we
-		// delete the Machine, so the post-check can require the count to grow
-		// (a genuinely new node) rather than matching a pre-existing one.
-		if v := targetVersion(mr); v != "" {
-			baseline, err := r.kube.CountReadyNodesAtVersion(ctx, v)
-			if err != nil {
-				return err
-			}
-			ns.ReplacementBaseline = baseline
-		}
-		ref, found, err := r.executor.Replace(ctx, ns.Node, mr.Spec.EffectiveMachineAPI())
+		ref, outcome, err := r.executor.Replace(ctx, ns.Node, mr.Spec.EffectiveMachineAPI())
 		if err != nil {
 			return err
 		}
-		if !found {
-			// No Machine backs this node, so replacement can never succeed; this is
-			// a permanent failure, not a retryable block. Marking it Failed (rather
-			// than Blocked) lets the failure threshold count it and stops the
-			// re-drain/re-replace retry loop that would otherwise spin until the
-			// global timeout.
+		switch outcome {
+		case executor.ReplaceNodeGone:
+			// The node object is already gone: a previous attempt (whose status
+			// write was lost) most likely deleted the Machine, or the replacement
+			// is already under way. Keep waiting instead of failing — and keep any
+			// previously captured baseline, which by now may already be satisfied.
+			ns.Message = "node already gone; awaiting replacement"
+			ns.Phase = v1alpha1.NodeAwaitingReplacement
+			return nil
+		case executor.ReplaceNoMachine:
+			// The node exists but no Machine backs it, so replacement can never
+			// succeed; this is a permanent failure, not a retryable block. Marking
+			// it Failed (rather than Blocked) lets the failure threshold count it
+			// and stops the re-drain/re-replace retry loop that would otherwise
+			// spin until the global timeout.
 			setNodeFailed(ns, v1alpha1.BlockMachineNotFound, "no Machine backs this node; cannot replace")
 			metrics.NodeReplacementsTotal.WithLabelValues("no_machine").Inc()
 			r.audit.Record(mr, corev1.EventTypeWarning, audit.ActionNodeBlocked, "node replacement failed: no backing Machine",
 				map[string]string{"node": ns.Node})
 			*inFlight--
 			return nil
+		}
+		// Capture how many Ready nodes are already at the target version before
+		// the Machine deletion takes effect, so the post-check can require the
+		// count to grow (a genuinely new node) rather than matching a
+		// pre-existing one.
+		if v := targetVersion(mr); v != "" {
+			baseline, err := r.kube.CountReadyNodesAtVersion(ctx, v)
+			if err != nil {
+				return err
+			}
+			ns.ReplacementBaseline = baseline
 		}
 		ns.Message = "deleted " + ref.String() + "; awaiting replacement"
 		ns.Phase = v1alpha1.NodeAwaitingReplacement
@@ -441,15 +468,37 @@ func shouldReleaseNode(p v1alpha1.NodePhase) bool {
 	}
 }
 
-// nodesToRelease returns the node names an aborting request should uncordon: the
-// nodes it cordoned, but only when the request asked for nodes to be returned to
-// service (UncordonAfter) and does not replace them (replacement destroys the
-// node, so there is nothing to return).
+// nodesToRelease returns the node names an aborting request should uncordon.
+//
+//   - While the Uncordon approval gate is pending, nothing is released: the
+//     approver has not yet allowed nodes back into service, and an abort (e.g.
+//     a global timeout while waiting) must not bypass that decision.
+//   - Replacement requests release only the nodes whose Machine was NOT deleted
+//     yet (Cordoning/Draining/PostCheck, or blocked before replacement): those
+//     nodes stay in the cluster and would otherwise be stranded cordoned. Nodes
+//     already past Replacing are being destroyed; there is nothing to return.
+//   - Otherwise the request's own UncordonAfter choice applies: false means the
+//     operator wants nodes left cordoned, so an abort keeps them cordoned too.
 func nodesToRelease(mr *v1alpha1.MaintenanceRequest) []string {
-	if !mr.Spec.UncordonAfter || mr.Spec.ReplaceNodes() {
+	if mr.Status.ApprovalGate == v1alpha1.GateUncordon {
 		return nil
 	}
 	var out []string
+	if mr.Spec.ReplaceNodes() {
+		for i := range mr.Status.Nodes {
+			ns := &mr.Status.Nodes[i]
+			preReplace := ns.Phase == v1alpha1.NodeCordoning || ns.Phase == v1alpha1.NodeDraining ||
+				ns.Phase == v1alpha1.NodePostCheck ||
+				(ns.Phase == v1alpha1.NodeBlocked && ns.BlockReason != v1alpha1.BlockReplaceTimeout)
+			if preReplace {
+				out = append(out, ns.Node)
+			}
+		}
+		return out
+	}
+	if !mr.Spec.UncordonAfter {
+		return nil
+	}
 	for i := range mr.Status.Nodes {
 		if shouldReleaseNode(mr.Status.Nodes[i].Phase) {
 			out = append(out, mr.Status.Nodes[i].Node)

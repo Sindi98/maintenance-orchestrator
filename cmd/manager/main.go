@@ -75,7 +75,6 @@ func main() {
 	if err := (&controller.MaintenancePolicyReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
-		Config: cfg,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to set up controller", "controller", "MaintenancePolicy")
 		os.Exit(1)

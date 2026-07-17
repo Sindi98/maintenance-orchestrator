@@ -107,3 +107,23 @@ func TestTerminalPhasesHaveNoOutgoing(t *testing.T) {
 		}
 	}
 }
+
+func TestCanPause(t *testing.T) {
+	pausable := map[v1alpha1.Phase]bool{
+		v1alpha1.PhasePlanned:          true,
+		v1alpha1.PhaseExecuting:        true,
+		v1alpha1.PhaseBlocked:          true,
+		v1alpha1.PhaseAwaitingApproval: true,
+		v1alpha1.PhasePending:          false,
+		v1alpha1.PhaseValidating:       false,
+		v1alpha1.PhasePaused:           false,
+		v1alpha1.PhaseCompleted:        false,
+		v1alpha1.PhaseFailed:           false,
+		v1alpha1.PhaseCancelled:        false,
+	}
+	for p, want := range pausable {
+		if got := sm.CanPause(p); got != want {
+			t.Errorf("CanPause(%q) = %v, want %v", p, got, want)
+		}
+	}
+}

@@ -12,6 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/Sindi98/maintenance-orchestrator/api/v1alpha1"
+	"github.com/Sindi98/maintenance-orchestrator/internal/statemachine"
 )
 
 //go:embed web/templates/*.html web/templates/fragments/*.html
@@ -48,36 +49,18 @@ func init() {
 }
 
 // funcs are the template helpers (badge classes, relative time, formatting).
+// Phase semantics (terminal, pausable) come from the statemachine package so
+// the dashboard can never disagree with the controller.
 var funcs = template.FuncMap{
 	"phaseClass":     phaseClass,
 	"nodePhaseClass": nodePhaseClass,
 	"checkClass":     checkClass,
 	"ago":            ago,
-	"agoPtr":         agoPtr,
-	"lower":          strings.ToLower,
 	"join":           strings.Join,
 	"pct":            pct,
-	"isTerminal":     isTerminal,
-	"canPause":       canPause,
+	"isTerminal":     statemachine.IsTerminal,
+	"canPause":       statemachine.CanPause,
 	"list":           func(s ...string) []string { return s },
-}
-
-func isTerminal(p v1alpha1.Phase) bool {
-	switch p {
-	case v1alpha1.PhaseCompleted, v1alpha1.PhaseFailed, v1alpha1.PhaseCancelled:
-		return true
-	default:
-		return false
-	}
-}
-
-func canPause(p v1alpha1.Phase) bool {
-	switch p {
-	case v1alpha1.PhasePlanned, v1alpha1.PhaseExecuting, v1alpha1.PhaseBlocked, v1alpha1.PhaseAwaitingApproval:
-		return true
-	default:
-		return false
-	}
 }
 
 func (s *Server) renderPage(w http.ResponseWriter, page string, data any) {
@@ -149,13 +132,6 @@ func ago(t metav1.Time) string {
 		return "-"
 	}
 	return humanizeDuration(time.Since(t.Time))
-}
-
-func agoPtr(t *metav1.Time) string {
-	if t == nil {
-		return "-"
-	}
-	return ago(*t)
 }
 
 func pct(done, total int32) int {

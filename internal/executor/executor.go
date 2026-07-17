@@ -17,12 +17,10 @@ import (
 	"github.com/Sindi98/maintenance-orchestrator/internal/kube"
 )
 
-// stuckGraceSlack is added on top of a pod's deletion grace period before we
-// classify it as stuck terminating.
+// stuckGraceSlack is how long past a pod's deletion deadline we wait before
+// classifying it as stuck terminating. The deadline itself (DeletionTimestamp)
+// already accounts for the pod's grace period.
 const stuckGraceSlack = 30 * time.Second
-
-// defaultGracePeriod is assumed when a terminating pod exposes no grace period.
-const defaultGracePeriod int64 = 30
 
 // Executor performs cordon/evict/uncordon operations.
 type Executor struct {
@@ -36,11 +34,11 @@ func New(c *kube.Client) *Executor {
 
 // Options tunes a single eviction round.
 type Options struct {
-	// Force switches from the eviction API to delete-based removal (grace 0).
+	// Force switches from the eviction API to delete-based removal, bypassing
+	// PodDisruptionBudgets. Pods keep their own termination grace period; only
+	// pods already stuck terminating past their deadline are removed with grace 0.
 	// The caller must have verified the policy permits it.
 	Force bool
-	// GracePeriodSeconds overrides the pods' default termination grace period.
-	GracePeriodSeconds *int64
 	// Now is injected for deterministic stuck-termination detection in tests.
 	Now time.Time
 }
@@ -83,29 +81,44 @@ func (e *Executor) Uncordon(ctx context.Context, nodeName string) error {
 	return e.Client.Uncordon(ctx, node)
 }
 
+// ReplaceOutcome tells the caller what Replace did, distinguishing "the node
+// object is already gone" (replacement already under way or done — keep
+// waiting) from "the node exists but no Machine backs it" (permanent failure).
+type ReplaceOutcome int
+
+const (
+	// ReplaceStarted means the backing Machine was found and its deletion requested.
+	ReplaceStarted ReplaceOutcome = iota
+	// ReplaceNodeGone means the node object no longer exists; a previous attempt
+	// most likely already deleted the Machine.
+	ReplaceNodeGone
+	// ReplaceNoMachine means the node exists but no Machine backs it, so
+	// replacement can never succeed.
+	ReplaceNoMachine
+)
+
 // Replace deletes the node's backing Machine so its owning MachineSet recreates
-// it at the pool's version. It reports the Machine acted on (for audit) and
-// whether one was found. A node that is already gone, or has no backing Machine,
-// returns found=false with no error so the caller can decide how to proceed.
-func (e *Executor) Replace(ctx context.Context, nodeName string, api v1alpha1.MachineAPI) (kube.MachineRef, bool, error) {
+// it at the pool's version. It reports the Machine acted on (for audit) and how
+// the attempt went.
+func (e *Executor) Replace(ctx context.Context, nodeName string, api v1alpha1.MachineAPI) (kube.MachineRef, ReplaceOutcome, error) {
 	node, err := e.Client.GetNode(ctx, nodeName)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			return kube.MachineRef{}, false, nil
+			return kube.MachineRef{}, ReplaceNodeGone, nil
 		}
-		return kube.MachineRef{}, false, err
+		return kube.MachineRef{}, ReplaceNoMachine, err
 	}
 	ref, err := e.Client.FindMachine(ctx, node, api)
 	if err != nil {
-		return kube.MachineRef{}, false, err
+		return kube.MachineRef{}, ReplaceNoMachine, err
 	}
 	if ref == nil {
-		return kube.MachineRef{}, false, nil
+		return kube.MachineRef{}, ReplaceNoMachine, nil
 	}
 	if err := e.Client.DeleteMachine(ctx, *ref); err != nil {
-		return *ref, true, err
+		return *ref, ReplaceStarted, err
 	}
-	return *ref, true, nil
+	return *ref, ReplaceStarted, nil
 }
 
 // NodeGone reports whether the node object no longer exists in the API.
@@ -115,22 +128,6 @@ func (e *Executor) NodeGone(ctx context.Context, nodeName string) (bool, error) 
 		return true, nil
 	}
 	return false, err
-}
-
-// Drained reports whether the node has no drain-blocking pods left, plus the
-// current blocking count.
-func (e *Executor) Drained(ctx context.Context, nodeName string) (bool, int32, error) {
-	pods, err := e.Client.ListPodsOnNode(ctx, nodeName)
-	if err != nil {
-		return false, 0, err
-	}
-	var blocking int32
-	for i := range pods {
-		if kube.IsDrainBlocking(&pods[i]) {
-			blocking++
-		}
-	}
-	return blocking == 0, blocking, nil
 }
 
 // EvictOnce evicts every currently-evictable pod on the node once and reports
@@ -160,6 +157,15 @@ func (e *Executor) EvictOnce(ctx context.Context, nodeName string, opts Options)
 
 		if kube.IsTerminating(pod) {
 			if terminatingTooLong(pod, now) {
+				// With Force, a pod stuck past its termination deadline (e.g. a dead
+				// kubelet never confirming the deletion) is removed with grace 0 so
+				// the drain can finish; without Force it blocks the node.
+				if opts.Force {
+					if err := e.forceDelete(ctx, pod); err == nil {
+						res.Evicted++
+						continue
+					}
+				}
 				stuck++
 			}
 			continue
@@ -185,20 +191,27 @@ func (e *Executor) EvictOnce(ctx context.Context, nodeName string, opts Options)
 	return res, nil
 }
 
-// removePod evicts (or, when Force is set, deletes) a single pod.
+// removePod evicts (or, when Force is set, deletes) a single pod. The force
+// delete keeps the pod's own termination grace period: Force bypasses PDBs,
+// not graceful shutdown (grace 0 is reserved for stuck-terminating pods).
 func (e *Executor) removePod(ctx context.Context, pod *corev1.Pod, opts Options) error {
 	if opts.Force {
-		grace := int64(0)
-		if opts.GracePeriodSeconds != nil {
-			grace = *opts.GracePeriodSeconds
-		}
-		err := e.Client.Delete(ctx, pod, client.GracePeriodSeconds(grace))
+		err := e.Client.Delete(ctx, pod)
 		if apierrors.IsNotFound(err) {
 			return nil
 		}
 		return err
 	}
-	return e.Client.Evict(ctx, pod, opts.GracePeriodSeconds)
+	return e.Client.Evict(ctx, pod, nil)
+}
+
+// forceDelete removes a pod immediately (grace 0). A missing pod is a no-op.
+func (e *Executor) forceDelete(ctx context.Context, pod *corev1.Pod) error {
+	err := e.Client.Delete(ctx, pod, client.GracePeriodSeconds(0))
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	return err
 }
 
 // classify maps eviction-round counters to a block reason. When the node is still
@@ -222,16 +235,13 @@ func classify(blocking, evictable, pdbBlocked, evictErrors, stuck int32) (string
 	}
 }
 
-// terminatingTooLong reports whether a terminating pod has exceeded its grace
-// period plus a fixed slack and should be treated as stuck.
+// terminatingTooLong reports whether a terminating pod has exceeded its
+// deletion deadline plus a fixed slack and should be treated as stuck.
+// DeletionTimestamp is the time the graceful deletion period ends (it already
+// includes the grace period), so only the slack is added on top.
 func terminatingTooLong(pod *corev1.Pod, now time.Time) bool {
 	if pod.DeletionTimestamp == nil {
 		return false
 	}
-	grace := defaultGracePeriod
-	if pod.DeletionGracePeriodSeconds != nil {
-		grace = *pod.DeletionGracePeriodSeconds
-	}
-	deadline := pod.DeletionTimestamp.Add(time.Duration(grace)*time.Second + stuckGraceSlack)
-	return now.After(deadline)
+	return now.After(pod.DeletionTimestamp.Add(stuckGraceSlack))
 }

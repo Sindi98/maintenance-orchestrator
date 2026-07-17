@@ -46,7 +46,7 @@ spec:
 apiVersion: maintenance.platform.dev/v1alpha1
 kind: MaintenanceRequest
 metadata:
-  name: pool-upgrade
+  name: pool-upgrade-replace
 spec:
   mode: Execute
   reason: "upgrade del pool worker a v1.30.2"

@@ -22,48 +22,58 @@ import (
 // reconcileValidating resolves the target, runs preflight, builds the plan and
 // routes to Blocked / DryRun-complete / AwaitingApproval / Planned.
 func (r *MaintenanceRequestReconciler) reconcileValidating(ctx context.Context, mr *v1alpha1.MaintenanceRequest, pol *policy.Effective) (ctrl.Result, error) {
-	mr.Status.Phase = v1alpha1.PhaseValidating
+	// A Blocked request re-validates through here; remember that so the audit
+	// records and metrics below only fire on the transition into Blocked, not on
+	// every re-validation poll.
+	wasBlocked := mr.Status.Phase == v1alpha1.PhaseBlocked
 
 	target, err := r.resolveTarget(ctx, mr)
 	if err != nil {
-		return r.fail(ctx, mr, "TargetResolution", err.Error())
+		if isPermanentTargetError(err) {
+			return r.fail(ctx, mr, "TargetResolution", err.Error())
+		}
+		return ctrl.Result{}, err
 	}
 	if len(target.Nodes) == 0 && len(target.Missing) == 0 {
 		setCondition(mr, v1alpha1.CondValidated, metav1.ConditionTrue, "NoTargets", "no nodes matched the target")
 		return r.complete(ctx, mr, "no matching nodes; nothing to do")
 	}
 
-	results, err := r.preflight.Run(ctx, preflight.Input{
-		Request:      mr,
-		Policy:       pol,
-		Nodes:        target.Nodes,
-		Universe:     target.Universe,
-		MissingNodes: target.Missing,
-		Now:          time.Now(),
-	})
+	results, err := r.runPreflight(ctx, mr, pol, target)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	mr.Status.Preflight = results
-	for _, code := range preflight.FailCodes(results) {
-		metrics.PreflightFailuresTotal.WithLabelValues(code).Inc()
+	if !wasBlocked {
+		for _, code := range preflight.FailCodes(results) {
+			metrics.PreflightFailuresTotal.WithLabelValues(code).Inc()
+		}
+		r.audit.Record(mr, corev1.EventTypeNormal, audit.ActionPreflightCompleted,
+			fmt.Sprintf("preflight completed: %d checks, worst=%s", len(results), preflight.Worst(results)), nil)
 	}
-	r.audit.Record(mr, corev1.EventTypeNormal, audit.ActionPreflightCompleted,
-		fmt.Sprintf("preflight completed: %d checks, worst=%s", len(results), preflight.Worst(results)), nil)
 
 	if preflight.HasFail(results) {
 		setCondition(mr, v1alpha1.CondGuardrailViolation, metav1.ConditionTrue, "PreflightFailed", "one or more preflight checks failed")
+		// DryRun never mutates, so a failing preflight does not need to hold it:
+		// the report (preflight results + conditions) is the deliverable.
+		if mr.Spec.Mode == v1alpha1.ModeDryRun {
+			setCondition(mr, v1alpha1.CondValidated, metav1.ConditionFalse, "PreflightFailed", "preflight checks failed; see status.preflight")
+			return r.complete(ctx, mr, "dry-run completed: preflight checks failed")
+		}
 		setCondition(mr, v1alpha1.CondValidated, metav1.ConditionFalse, "PreflightFailed", "blocked by failed preflight checks")
 		mr.Status.Phase = v1alpha1.PhaseBlocked
 		mr.Status.Message = "blocked by failed preflight checks"
-		metrics.BlockedDrainsTotal.WithLabelValues("Preflight").Inc()
-		r.audit.Record(mr, corev1.EventTypeWarning, audit.ActionBlocked, "blocked by failed preflight checks", nil)
+		if !wasBlocked {
+			metrics.BlockedDrainsTotal.WithLabelValues("Preflight").Inc()
+			r.audit.Record(mr, corev1.EventTypeWarning, audit.ActionBlocked, "blocked by failed preflight checks", nil)
+		}
 		if err := r.updateStatus(ctx, mr); err != nil {
 			return ctrl.Result{}, err
 		}
 		r.refreshActiveGauge(ctx)
 		return r.requeue(r.Config.GlobalRequeueInterval.Duration), nil
 	}
+	setCondition(mr, v1alpha1.CondGuardrailViolation, metav1.ConditionFalse, "PreflightPassed", "no failing preflight checks")
 	setCondition(mr, v1alpha1.CondValidated, metav1.ConditionTrue, "Validated", "preflight checks passed")
 
 	plan, err := r.planner.Build(ctx, planner.Input{Request: mr, Policy: pol, Nodes: target.Nodes})
@@ -77,6 +87,16 @@ func (r *MaintenanceRequestReconciler) reconcileValidating(ctx context.Context, 
 	if mr.Spec.Mode == v1alpha1.ModeDryRun {
 		setCondition(mr, v1alpha1.CondPlanned, metav1.ConditionTrue, "DryRun", "dry-run plan generated")
 		return r.complete(ctx, mr, "dry-run completed")
+	}
+
+	// Advisory never drains, so approval gates do not apply to it.
+	if mr.Spec.Mode == v1alpha1.ModeAdvisory {
+		mr.Status.Phase = v1alpha1.PhasePlanned
+		mr.Status.Message = "advisory: monitoring"
+		if err := r.updateStatus(ctx, mr); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.requeue(r.Config.GlobalRequeueInterval.Duration), nil
 	}
 
 	// Drain approval gate.
@@ -153,7 +173,10 @@ func (r *MaintenanceRequestReconciler) reconcileAwaitingApproval(ctx context.Con
 func (r *MaintenanceRequestReconciler) reconcilePlanned(ctx context.Context, mr *v1alpha1.MaintenanceRequest, pol *policy.Effective) (ctrl.Result, error) {
 	target, err := r.resolveTarget(ctx, mr)
 	if err != nil {
-		return r.fail(ctx, mr, "TargetResolution", err.Error())
+		if isPermanentTargetError(err) {
+			return r.fail(ctx, mr, "TargetResolution", err.Error())
+		}
+		return ctrl.Result{}, err
 	}
 	plan, err := r.planner.Build(ctx, planner.Input{Request: mr, Policy: pol, Nodes: target.Nodes})
 	if err != nil {
@@ -163,8 +186,18 @@ func (r *MaintenanceRequestReconciler) reconcilePlanned(ctx context.Context, mr 
 	setCondition(mr, v1alpha1.CondPlanned, metav1.ConditionTrue, "Planned",
 		fmt.Sprintf("plan: %d node(s), risk %d/100", plan.TotalNodes, plan.RiskScore))
 
-	// Advisory never mutates: refresh and keep advising.
+	// Advisory never mutates: refresh preflight + plan and keep advising, moving
+	// to Blocked (and back) as guardrail status changes.
 	if mr.Spec.Mode == v1alpha1.ModeAdvisory {
+		results, err := r.runPreflight(ctx, mr, pol, target)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		mr.Status.Preflight = results
+		if preflight.HasFail(results) {
+			return r.blockOnPreflight(ctx, mr)
+		}
+		setCondition(mr, v1alpha1.CondGuardrailViolation, metav1.ConditionFalse, "PreflightPassed", "no failing preflight checks")
 		mr.Status.Message = "advisory: plan refreshed (no mutation)"
 		if err := r.updateStatus(ctx, mr); err != nil {
 			return ctrl.Result{}, err
@@ -184,6 +217,9 @@ func (r *MaintenanceRequestReconciler) reconcilePlanned(ctx context.Context, mr 
 	if !open {
 		setCondition(mr, v1alpha1.CondWindowOpen, metav1.ConditionFalse, "WindowClosed", "outside maintenance window")
 		mr.Status.Message = "waiting for maintenance window"
+		if next, ok := preflight.NextWindowOpening(mr, pol.Spec, time.Now()); ok {
+			mr.Status.Message = "waiting for maintenance window (next opening " + next.Format(time.RFC3339) + ")"
+		}
 		if err := r.updateStatus(ctx, mr); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -192,6 +228,17 @@ func (r *MaintenanceRequestReconciler) reconcilePlanned(ctx context.Context, mr 
 	setCondition(mr, v1alpha1.CondWindowOpen, metav1.ConditionTrue, "WindowOpen", "within maintenance window")
 
 	if len(mr.Status.Nodes) == 0 {
+		// Last-line defense: approval or window waits can be long, and the target
+		// set was just re-resolved — re-run preflight so execution never starts
+		// against nodes the guardrails would no longer allow.
+		results, err := r.runPreflight(ctx, mr, pol, target)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		mr.Status.Preflight = results
+		if preflight.HasFail(results) {
+			return r.blockOnPreflight(ctx, mr)
+		}
 		mr.Status.Nodes = initNodeStatuses(plan)
 	}
 	now := metav1.Now()
@@ -207,6 +254,37 @@ func (r *MaintenanceRequestReconciler) reconcilePlanned(ctx context.Context, mr 
 	}
 	r.refreshActiveGauge(ctx)
 	return ctrl.Result{Requeue: true}, nil
+}
+
+// runPreflight executes the preflight engine against an already-resolved target.
+func (r *MaintenanceRequestReconciler) runPreflight(ctx context.Context, mr *v1alpha1.MaintenanceRequest, pol *policy.Effective, target resolvedTarget) ([]v1alpha1.PreflightCheckResult, error) {
+	return r.preflight.Run(ctx, preflight.Input{
+		Request:      mr,
+		Policy:       pol,
+		Nodes:        target.Nodes,
+		Universe:     target.Universe,
+		MissingNodes: target.Missing,
+		Now:          time.Now(),
+	})
+}
+
+// blockOnPreflight moves the request to Blocked because of failing preflight
+// checks. Audit records and metrics fire only when this is a transition into
+// Blocked, so a request that stays blocked does not spam them on every poll.
+func (r *MaintenanceRequestReconciler) blockOnPreflight(ctx context.Context, mr *v1alpha1.MaintenanceRequest) (ctrl.Result, error) {
+	transition := mr.Status.Phase != v1alpha1.PhaseBlocked
+	setCondition(mr, v1alpha1.CondGuardrailViolation, metav1.ConditionTrue, "PreflightFailed", "one or more preflight checks failed")
+	mr.Status.Phase = v1alpha1.PhaseBlocked
+	mr.Status.Message = "blocked by failed preflight checks"
+	if transition {
+		metrics.BlockedDrainsTotal.WithLabelValues("Preflight").Inc()
+		r.audit.Record(mr, corev1.EventTypeWarning, audit.ActionBlocked, "blocked by failed preflight checks", nil)
+	}
+	if err := r.updateStatus(ctx, mr); err != nil {
+		return ctrl.Result{}, err
+	}
+	r.refreshActiveGauge(ctx)
+	return r.requeue(r.Config.GlobalRequeueInterval.Duration), nil
 }
 
 // reconcilePaused holds the request until spec.pause clears, then resumes.
@@ -227,24 +305,47 @@ func (r *MaintenanceRequestReconciler) reconcilePaused(ctx context.Context, mr *
 // reconcileBlocked retries execution-time blocks (within the global timeout) or
 // re-validates a preflight-time block.
 func (r *MaintenanceRequestReconciler) reconcileBlocked(ctx context.Context, mr *v1alpha1.MaintenanceRequest, pol *policy.Effective) (ctrl.Result, error) {
-	_ = pol
 	if r.globalTimedOut(mr) {
 		return r.fail(ctx, mr, "Timeout", "global timeout exceeded while blocked")
 	}
 
 	if mr.Status.Plan != nil && len(mr.Status.Nodes) > 0 {
-		var retried int
+		// A retry re-starts work on the node, so it honors the same gates as a
+		// fresh start: the maintenance window and the effective concurrency cap.
+		if open, err := preflight.WindowsOpen(mr, pol.Spec, time.Now()); err != nil || !open {
+			mr.Status.Message = "blocked; waiting for maintenance window to retry"
+			if err := r.updateStatus(ctx, mr); err != nil {
+				return ctrl.Result{}, err
+			}
+			return r.requeue(r.Config.GlobalRequeueInterval.Duration), nil
+		}
+		concurrency := pol.Concurrency(mr.Spec.MaxConcurrent)
+
+		var retried int32
 		now := metav1.Now()
 		for i := range mr.Status.Nodes {
 			ns := &mr.Status.Nodes[i]
-			if ns.Phase == v1alpha1.NodeBlocked {
-				ns.Phase = v1alpha1.NodeDraining
-				ns.BlockReason = ""
-				ns.Message = "retrying after block"
-				ns.StartTime = &now
-				ns.EndTime = nil
-				retried++
+			if ns.Phase != v1alpha1.NodeBlocked || retried >= concurrency {
+				continue
 			}
+			// The retry path depends on why the node blocked: a replacement
+			// timeout happened AFTER its Machine was deleted, so the node must
+			// resume waiting for its replacement — re-draining it would re-run
+			// the whole replacement flow against a node that may already be gone.
+			// Drain-time blocks (PDB, eviction errors, stuck terminations, drain
+			// timeout) restart from Cordoning so the cordon is re-asserted before
+			// evictions resume.
+			if ns.BlockReason == v1alpha1.BlockReplaceTimeout {
+				ns.Phase = v1alpha1.NodeAwaitingReplacement
+				ns.Message = "retrying: awaiting replacement node"
+			} else {
+				ns.Phase = v1alpha1.NodeCordoning
+				ns.Message = "retrying after block"
+			}
+			ns.BlockReason = ""
+			ns.StartTime = &now
+			ns.EndTime = nil
+			retried++
 		}
 		if retried == 0 {
 			return r.requeue(r.Config.GlobalRequeueInterval.Duration), nil
@@ -259,12 +360,10 @@ func (r *MaintenanceRequestReconciler) reconcileBlocked(ctx context.Context, mr 
 		return r.requeue(r.Config.EvictionPollInterval.Duration), nil
 	}
 
-	mr.Status.Phase = v1alpha1.PhaseValidating
-	mr.Status.Message = "re-validating after block"
-	if err := r.updateStatus(ctx, mr); err != nil {
-		return ctrl.Result{}, err
-	}
-	return r.requeue(r.Config.GlobalRequeueInterval.Duration), nil
+	// Preflight-time block: re-validate in place. reconcileValidating keeps the
+	// phase at Blocked while checks still fail (no Validating<->Blocked flicker,
+	// no repeated audit records) and moves on when they pass.
+	return r.reconcileValidating(ctx, mr, pol)
 }
 
 // resumePhase computes the phase a paused request resumes into.
